@@ -89,12 +89,12 @@ def set_seed(seed):
     os.environ['CUBLAS_WORKSPACE_CONFIG'] = ':4096:8'
     
 def acquire_device(args):
-    if args.use_gpu and args.gpu_type == 'cuda':
+    if args.use_gpu and args.gpu_type == 'cuda' and torch.cuda.is_available():
         os.environ["CUDA_VISIBLE_DEVICES"] = str(
             args.gpu) if not args.use_multi_gpu else args.devices
         device = torch.device('cuda:{}'.format(args.gpu))
         print('Use GPU: cuda:{}'.format(args.gpu))
-    elif args.use_gpu and args.gpu_type == 'mps':
+    elif args.use_gpu and args.gpu_type == 'mps' and hasattr(torch.backends, 'mps') and torch.backends.mps.is_available():
         device = torch.device('mps')
         print('Use GPU: mps')
     else:
@@ -278,7 +278,7 @@ def test(args, model, test_data, test_loader, setting, device, test=0):
 
     return mae, mse, rmse, mape, mspe
 
-def args_train():
+def build_arg_parser():
     parser = argparse.ArgumentParser(description='TimesNet')
 
     # basic config
@@ -550,8 +550,10 @@ def args_train():
     parser.add_argument('--exp_label', type=str, default=None,
                         help='Experiment label for WandB logging (e.g., "baseline", "exp1", "final")')
 
-    args = parser.parse_args()
-    
+    return parser
+
+
+def finalize_args(args):
     if torch.cuda.is_available() and args.use_gpu:
         args.device = torch.device('cuda:{}'.format(args.gpu))
         print('Using GPU')
@@ -570,5 +572,11 @@ def args_train():
 
     print('Args in experiment:')
     print_args(args)
-    
+
     return args
+
+
+def args_train():
+    parser = build_arg_parser()
+    args = parser.parse_args()
+    return finalize_args(args)
