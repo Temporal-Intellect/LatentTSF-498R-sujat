@@ -436,17 +436,21 @@ def evaluate_online_streaming(
     args,
     device: torch.device,
     latent_norm=None,
+    cached_test_tensors: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = None,
 ) -> Dict[str, float]:
     """
     Strictly leak-free online streaming TTA evaluation on test_data (batch_size=1,
     shuffle=False). Predicts and records each window BEFORE enqueuing it, and only
     updates adapter weights on past windows whose full pred_len horizon has elapsed.
+
+    If `cached_test_tensors = (z_pred_all, y_pred_all, z_y_all, y_target_all)` is
+    provided (precomputed sequentially with frozen encoder/forecaster), avoids
+    redundant Stage-1/Stage-2 forward passes with bit-for-bit identical results.
     """
     encoder.eval()
     forecaster.eval()
     f_dim = -1 if args.features == "MS" else 0
 
-    online_loader = DataLoader(test_data, batch_size=1, shuffle=False, drop_last=False, num_workers=0)
     queue = DelayedOnlineQueue(pred_len=args.pred_len)
     optimizer = torch.optim.Adam(adapter.parameters(), lr=args.online_lr)
 
@@ -455,19 +459,37 @@ def evaluate_online_streaming(
     n_updates = 0
     step_stride = getattr(args, "step", 1)
 
-    for idx, (batch_x, batch_y, batch_x_mark, batch_y_mark) in enumerate(online_loader):
-        origin_idx = idx * step_stride + args.seq_len
-        batch_x = batch_x.float().to(device)
-        batch_y = batch_y.float().to(device)
-        batch_x_mark = batch_x_mark.float().to(device)
-        batch_y_mark = batch_y_mark.float().to(device)
+    if cached_test_tensors is not None:
+        zp_all, yp_all, zy_all, yt_all = cached_test_tensors
+        total_steps = zp_all.shape[0]
+        iterator = range(total_steps)
+    else:
+        online_loader = DataLoader(test_data, batch_size=1, shuffle=False, drop_last=False, num_workers=0)
+        iterator = enumerate(online_loader)
+
+    for item in iterator:
+        if cached_test_tensors is not None:
+            idx = item
+            origin_idx = idx * step_stride + args.seq_len
+            z_pred = zp_all[idx : idx + 1].to(device)
+            y_pred_base = yp_all[idx : idx + 1].to(device)
+            z_y = zy_all[idx : idx + 1].to(device)
+            y_target = yt_all[idx : idx + 1].to(device)
+        else:
+            idx, (batch_x, batch_y, batch_x_mark, batch_y_mark) = item
+            origin_idx = idx * step_stride + args.seq_len
+            batch_x = batch_x.float().to(device)
+            batch_y = batch_y.float().to(device)
+            batch_x_mark = batch_x_mark.float().to(device)
+            batch_y_mark = batch_y_mark.float().to(device)
 
         # 1. Predict strictly BEFORE any update at this timestamp
         adapter.eval()
         with torch.no_grad():
-            z_pred, y_pred_base, z_y, y_target = forward_frozen_stage2(
-                encoder, forecaster, batch_x, batch_y, batch_x_mark, batch_y_mark, args, device, latent_norm
-            )
+            if cached_test_tensors is None:
+                z_pred, y_pred_base, z_y, y_target = forward_frozen_stage2(
+                    encoder, forecaster, batch_x, batch_y, batch_x_mark, batch_y_mark, args, device, latent_norm
+                )
             y_out, z_tilde = apply_adapter_step(
                 adapter,
                 args.adapter_type,
@@ -819,8 +841,17 @@ def main():
             adapter = build_adapter(args, c_out_eff).float().to(device)
             if args.adapter_type == "latent_aday" and args.adapter_form == "add_scaled" and z_std is not None:
                 adapter.set_latent_std(z_std)
+        cached_test_tensors = cached_test_loader.dataset.tensors if args.cache_latents and cached_test_loader is not None else None
         on_test = evaluate_online_streaming(
-            encoder, forecaster, test_data, adapter, criterion, args, device, latent_norm=latent_norm
+            encoder,
+            forecaster,
+            test_data,
+            adapter,
+            criterion,
+            args,
+            device,
+            latent_norm=latent_norm,
+            cached_test_tensors=cached_test_tensors,
         )
         on_dmse = 100.0 * (on_test["obs_mse"] - base_test["obs_mse"]) / max(base_test["obs_mse"], 1e-12)
         on_dmae = 100.0 * (on_test["obs_mae"] - base_test["obs_mae"]) / max(base_test["obs_mae"], 1e-12)

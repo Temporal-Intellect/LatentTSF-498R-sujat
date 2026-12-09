@@ -515,8 +515,8 @@ def build_arg_parser():
                         help='Weight on L1 reconstruction D(Z_Y) vs Y (not in paper); disabled by default')
 
     # AutoEncoder architecture type
-    parser.add_argument('--ae_type', type=str, default='MLP', choices=['Temporal', 'TemporalCNN', 'MLP', 'MLP_REVIN', 'CNN'],
-                        help='AutoEncoder architecture type: MLP or CNN (1D-Conv)')
+    parser.add_argument('--ae_type', type=str, default='MLP', choices=['Temporal', 'TemporalCNN', 'MLP', 'MLP_GELU', 'MLP_SILU', 'MLP_SOFTPLUS', 'MLP_REVIN', 'CNN'],
+                        help='AutoEncoder architecture type: MLP, MLP_GELU, MLP_SILU, MLP_SOFTPLUS, MLP_REVIN, CNN, Temporal, TemporalCNN')
     parser.add_argument('--ae_loss', type=str, default='MSE', choices=['MSE', 'MAE'],
                         help='AutoEncoder training loss function: MSE or MAE')
     parser.add_argument('--revin_affine', type=int, default=1,

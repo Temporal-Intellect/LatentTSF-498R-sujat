@@ -158,6 +158,121 @@ class FactorizedLatentAdaY(nn.Module):
         return z_tilde
 
 
+class FactorizedLatentAdaX(nn.Module):
+    """
+    Principled Latent-AdaX: Factorized input-side delta-Adapter operating on the
+    frozen encoded lookback Z_X (B, L, D) BEFORE the frozen Stage-2 forecaster F.
+
+    Default multiplicative form:
+        Z_X_tilde = Z_X * (1 + delta * tanh(A_phi(Z_X)))
+    Also supports 'add_scaled' (sigma_Z-scaled additive) and 'add'.
+    Exact zero-init guarantees Z_X_tilde == Z_X at step 0; LayerNorm is B=1 safe.
+    """
+
+    def __init__(
+        self,
+        seq_len: int,
+        d_model: int,
+        delta: float = 0.1,
+        rank: int = 32,
+        temporal_hidden: int = 32,
+        dropout: float = 0.0,
+        form: str = "mul",
+        relu_clamp: bool = False,
+    ):
+        super().__init__()
+        if form not in ("mul", "add_scaled", "add"):
+            raise ValueError(f"Unsupported form '{form}'; choose from 'mul', 'add_scaled', 'add'")
+        self.seq_len = seq_len
+        self.d_model = d_model
+        self.delta = float(delta)
+        self.form = form
+        self.relu_clamp = bool(relu_clamp)
+
+        self.net = _FactorizedBackbone(
+            pred_len=seq_len,
+            in_dim=d_model,
+            out_dim=d_model,
+            delta=delta,
+            rank=rank,
+            temporal_hidden=temporal_hidden,
+            dropout=dropout,
+        )
+        self.register_buffer("latent_std", torch.ones(1, 1, d_model))
+
+    def set_latent_std(self, std_tensor: torch.Tensor) -> None:
+        self.latent_std.copy_(std_tensor.detach().to(self.latent_std.device).view(1, 1, self.d_model))
+
+    def raw_delta(self, z_x: torch.Tensor) -> torch.Tensor:
+        return self.net(z_x)
+
+    def forward(self, z_x: torch.Tensor) -> torch.Tensor:
+        adj = self.raw_delta(z_x)
+        if self.form == "mul":
+            z_x_tilde = z_x * (1.0 + adj)
+        elif self.form == "add_scaled":
+            z_x_tilde = z_x + adj * self.latent_std
+        else:
+            z_x_tilde = z_x + adj
+
+        if self.relu_clamp:
+            z_x_tilde = F.relu(z_x_tilde)
+        return z_x_tilde
+
+
+class FactorizedLatentAdaXY(nn.Module):
+    """
+    Composite Latent-AdaX+Y: combines input-side nudging before frozen F
+    with output-side residual correction after frozen F.
+    """
+
+    def __init__(
+        self,
+        seq_len: int,
+        pred_len: int,
+        d_model: int,
+        delta_x: float = 0.1,
+        delta_y: float = 0.1,
+        rank: int = 32,
+        temporal_hidden_x: int = 32,
+        temporal_hidden_y: int = 64,
+        dropout: float = 0.0,
+        form: str = "mul",
+        relu_clamp: bool = False,
+    ):
+        super().__init__()
+        self.ada_x = FactorizedLatentAdaX(
+            seq_len=seq_len,
+            d_model=d_model,
+            delta=delta_x,
+            rank=rank,
+            temporal_hidden=temporal_hidden_x,
+            dropout=dropout,
+            form=form,
+            relu_clamp=relu_clamp,
+        )
+        self.ada_y = FactorizedLatentAdaY(
+            pred_len=pred_len,
+            d_model=d_model,
+            delta=delta_y,
+            rank=rank,
+            temporal_hidden=temporal_hidden_y,
+            dropout=dropout,
+            form=form,
+            relu_clamp=relu_clamp,
+        )
+
+    def set_latent_std(self, std_tensor: torch.Tensor) -> None:
+        self.ada_x.set_latent_std(std_tensor)
+        self.ada_y.set_latent_std(std_tensor)
+
+    def adapt_x(self, z_x: torch.Tensor) -> torch.Tensor:
+        return self.ada_x(z_x)
+
+    def adapt_y(self, z_pred: torch.Tensor) -> torch.Tensor:
+        return self.ada_y(z_pred)
+
+
 class FactorizedObsAdaY(nn.Module):
     """
     Capacity-matched observation-space delta-Adapter baseline:
@@ -324,6 +439,9 @@ class OnlineRecord:
     y_pred: torch.Tensor
     y_true: torch.Tensor
     z_y: torch.Tensor
+    z_x: Optional[torch.Tensor] = None
+    x_mark: Optional[torch.Tensor] = None
+    y_mark: Optional[torch.Tensor] = None
 
 
 class DelayedOnlineQueue:
@@ -333,8 +451,8 @@ class DelayedOnlineQueue:
     A forecast issued at time origin `t_0` covering `[t_0, t_0 + pred_len)` is only
     released for adapter updates once `current_origin >= t_0 + pred_len`, ensuring
     all `pred_len` ground-truth steps have strictly elapsed. Works for any stride
-    `step >= 1` and caches frozen `(z_pred, y_pred, z_y)` so frozen E/F need not
-    be re-executed during adaptation.
+    `step >= 1` and caches frozen `(z_pred, y_pred, z_y)` (plus optional `z_x`,
+    `x_mark`, `y_mark` for Ada-X / Ada-X+Y) so frozen E need not be re-executed.
     """
 
     def __init__(self, pred_len: int):
@@ -353,6 +471,9 @@ class DelayedOnlineQueue:
         y_pred: torch.Tensor,
         y_true: torch.Tensor,
         z_y: torch.Tensor,
+        z_x: Optional[torch.Tensor] = None,
+        x_mark: Optional[torch.Tensor] = None,
+        y_mark: Optional[torch.Tensor] = None,
     ) -> None:
         self._queue.append(
             OnlineRecord(
@@ -361,6 +482,9 @@ class DelayedOnlineQueue:
                 y_pred=y_pred.detach().cpu(),
                 y_true=y_true.detach().cpu(),
                 z_y=z_y.detach().cpu(),
+                z_x=z_x.detach().cpu() if z_x is not None else None,
+                x_mark=x_mark.detach().cpu() if x_mark is not None else None,
+                y_mark=y_mark.detach().cpu() if y_mark is not None else None,
             )
         )
 
@@ -434,18 +558,46 @@ def compute_latent_geometry(z_pred, z_true) -> Dict[str, float]:
     }
 
 
-def _extract_mlp_decoder_weights(encoder: nn.Module) -> Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+def _extract_mlp_decoder_weights(encoder: nn.Module) -> Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, str]]:
     """
-    Extract (W_d1, b_d1, W_d2) from LatentTSF's standard 2-layer ReLU MLP AutoEncoder decoder.
-    Returns None if decoder does not match that exact structure.
+    Extract (W_d1, b_d1, W_d2, act_name) from LatentTSF's 2-layer MLP AutoEncoder decoder.
+    Supports ReLU, GELU, and SiLU hidden activations. Returns None otherwise.
     """
     enc = encoder.module if isinstance(encoder, nn.DataParallel) else encoder
     dec = getattr(enc, "decoder", None)
     if not isinstance(dec, nn.Sequential) or len(dec) < 3:
         return None
-    if isinstance(dec[0], nn.Linear) and isinstance(dec[1], nn.ReLU) and isinstance(dec[2], nn.Linear):
-        return dec[0].weight.detach(), dec[0].bias.detach(), dec[2].weight.detach()
+    if isinstance(dec[0], nn.Linear) and isinstance(dec[2], nn.Linear):
+        if isinstance(dec[1], nn.ReLU):
+            act_name = "relu"
+        elif isinstance(dec[1], nn.GELU):
+            act_name = "gelu"
+        elif isinstance(dec[1], nn.SiLU):
+            act_name = "silu"
+        elif isinstance(dec[1], nn.Softplus):
+            act_name = "softplus"
+        else:
+            return None
+        return dec[0].weight.detach(), dec[0].bias.detach(), dec[2].weight.detach(), act_name
     return None
+
+
+def _activation_derivative(u: torch.Tensor, act_name: str) -> torch.Tensor:
+    """Exact elementwise derivative sigma'(u) for ReLU, GELU (exact erf), and SiLU."""
+    if act_name == "relu":
+        return (u > 0).to(u.dtype)
+    elif act_name == "gelu":
+        inv_sqrt2 = 1.0 / np.sqrt(2.0)
+        inv_sqrt2pi = 1.0 / np.sqrt(2.0 * np.pi)
+        cdf = 0.5 * (1.0 + torch.erf(u * inv_sqrt2))
+        pdf = inv_sqrt2pi * torch.exp(-0.5 * u * u)
+        return cdf + u * pdf
+    elif act_name == "silu":
+        sig = torch.sigmoid(u)
+        return sig * (1.0 + u * (1.0 - sig))
+    elif act_name == "softplus":
+        return torch.sigmoid(u)
+    raise ValueError(f"Unsupported activation derivative: {act_name}")
 
 
 def _ljung_box_on_series(series_1d: np.ndarray, lags: int = 24) -> Tuple[float, float]:
@@ -574,7 +726,8 @@ def run_pre_diagnostics(
     margin_info: Dict[str, object] = {"available": False}
 
     if dec_weights is not None:
-        w1, b1, w2 = [t.cpu().double() for t in dec_weights]  # w1: (d_ff, D), w2: (C, d_ff)
+        w1_raw, b1_raw, w2_raw, act_name = dec_weights
+        w1, b1, w2 = w1_raw.cpu().double(), b1_raw.cpu().double(), w2_raw.cpu().double()
         z_flat = z_preds.reshape(-1, D).double()
         r_flat = r_z.reshape(-1, D).double()
         n_pts = min(max_jacobian_samples, z_flat.shape[0])
@@ -582,27 +735,33 @@ def run_pre_diagnostics(
         z_sub = z_flat[sample_idx]
         r_sub = r_flat[sample_idx]
 
-        # ReLU hyperplane distances: |w1 @ z + b1| / ||w1_j||_2
+        # ReLU hyperplane distances (for ReLU) + universal local Jacobian jump metric at radius delta
         row_norms = torch.linalg.norm(w1, dim=1).clamp_min(1e-12)  # (d_ff,)
         pre_act = z_sub @ w1.T + b1.unsqueeze(0)  # (n_pts, d_ff)
         dists = pre_act.abs() / row_norms.unsqueeze(0)  # (n_pts, d_ff)
         min_dists = dists.min(dim=1).values  # (n_pts,)
         trust_radius_l2 = float(delta * np.sqrt(D))
-        margin_info = {
-            "available": True,
-            "trust_radius_l2": trust_radius_l2,
-            "median_hyperplane_dist": float(min_dists.median().item()),
-            "p10_hyperplane_dist": float(torch.quantile(min_dists, 0.10).item()),
-            "frac_strictly_inside_linear_region": float((min_dists > trust_radius_l2).float().mean().item()),
-        }
 
-        # Per-point exact Jacobian J_t = w2 @ diag(pre_act > 0) @ w1
+        # Per-point exact Jacobian J_t = w2 @ diag(sigma'(pre_act)) @ w1
+        # plus relative Jacobian jump ||J(z + delta*u) - J(z)||_F / ||J(z)||_F
+        gen = torch.Generator().manual_seed(0)
+        rand_u = (torch.rand(z_sub.shape, generator=gen, dtype=torch.float64) * 2.0 - 1.0)
+        pre_act_pert = (z_sub + delta * rand_u) @ w1.T + b1.unsqueeze(0)
+
         kappas = []
         ranks = []
         row_ratios = []
+        jac_jumps = []
         for idx_pt in range(n_pts):
-            mask = (pre_act[idx_pt] > 0).double()
-            J = (w2 * mask.unsqueeze(0)) @ w1  # (C, D)
+            deriv = _activation_derivative(pre_act[idx_pt], act_name)
+            J = (w2 * deriv.unsqueeze(0)) @ w1  # (C, D)
+
+            deriv_p = _activation_derivative(pre_act_pert[idx_pt], act_name)
+            J_p = (w2 * deriv_p.unsqueeze(0)) @ w1
+            j_norm = float(torch.linalg.norm(J, ord="fro").item())
+            if j_norm > 1e-12:
+                jac_jumps.append(float(torch.linalg.norm(J_p - J, ord="fro").item() / j_norm))
+
             _, sv, vh = torch.linalg.svd(J, full_matrices=False)
             tol = max(C, D) * 1e-6 * (sv[0].item() if sv.numel() > 0 else 1.0)
             eff_r = int((sv > tol).sum().item())
@@ -618,8 +777,22 @@ def run_pre_diagnostics(
                 proj = v_active @ r_vec
                 row_ratios.append(float(torch.dot(proj, proj).item() / r_norm2))
 
+        margin_info = {
+            "available": True,
+            "decoder_activation": act_name,
+            "trust_radius_l2": trust_radius_l2,
+            "median_hyperplane_dist": float(min_dists.median().item()),
+            "p10_hyperplane_dist": float(torch.quantile(min_dists, 0.10).item()),
+            "frac_strictly_inside_linear_region": (
+                float((min_dists > trust_radius_l2).float().mean().item()) if act_name == "relu" else None
+            ),
+            "mean_rel_jacobian_jump_at_delta": float(np.mean(jac_jumps)) if jac_jumps else float("nan"),
+            "p90_rel_jacobian_jump_at_delta": float(np.percentile(jac_jumps, 90)) if jac_jumps else float("nan"),
+        }
+
         jacobian_info = {
             "available": True,
+            "decoder_activation": act_name,
             "obs_dim_C": int(C),
             "latent_dim_D": int(D),
             "regime": "expansion (D > C)" if D > C else ("compression (D < C)" if D < C else "equal (D == C)"),

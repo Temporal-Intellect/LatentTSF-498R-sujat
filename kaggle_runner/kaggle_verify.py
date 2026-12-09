@@ -181,24 +181,42 @@ def push_dataset(kaggle_bin: str, username: str) -> None:
     print("Warning: dataset status did not report 'ready' within 120s; proceeding to kernel push.")
 
 
-def push_kernel(kaggle_bin: str, username: str, run_pilot: bool, stage2_epochs: int, enable_gpu: bool = True) -> None:
+def push_kernel(
+    kaggle_bin: str,
+    username: str,
+    run_pilot: bool,
+    stage2_epochs: int,
+    enable_gpu: bool = True,
+    script_path: Path = RUNNER_SCRIPT,
+    kernel_slug: str = KERNEL_SLUG,
+    kernel_title: str = "LatentTSF Principled Latent-AdaY Verify",
+    latent_obs_weight: float = 1.0,
+    latent_lambda_z: float = 0.1,
+    ae_types: list[str] | None = None,
+) -> None:
     if STAGE_KERNEL_DIR.exists():
         shutil.rmtree(STAGE_KERNEL_DIR)
     STAGE_KERNEL_DIR.mkdir(parents=True, exist_ok=True)
 
     # Inject run configuration at top of copied kernel script
-    script_src = RUNNER_SCRIPT.read_text()
+    script_src = Path(script_path).read_text()
     header = (
         f"RUN_PILOT = {bool(run_pilot)}\n"
         f"STAGE2_EPOCHS = {int(stage2_epochs)}\n"
-        f"DATASET_INPUT_SLUG = {DATASET_SLUG!r}\n\n"
+        f"DATASET_INPUT_SLUG = {DATASET_SLUG!r}\n"
+        f"LATENT_OBS_WEIGHT = {float(latent_obs_weight)}\n"
+        f"LATENT_LAMBDA_Z = {float(latent_lambda_z)}\n"
     )
-    (STAGE_KERNEL_DIR / "run_on_kaggle.py").write_text(header + script_src)
+    if ae_types:
+        header += f"AE_TYPES = {list(ae_types)!r}\n"
+    header += "\n"
+    code_filename = Path(script_path).name
+    (STAGE_KERNEL_DIR / code_filename).write_text(header + script_src)
 
     meta = {
-        "id": f"{username}/{KERNEL_SLUG}",
-        "title": "LatentTSF Principled Latent-AdaY Verify",
-        "code_file": "run_on_kaggle.py",
+        "id": f"{username}/{kernel_slug}",
+        "title": kernel_title,
+        "code_file": code_filename,
         "language": "python",
         "kernel_type": "script",
         "is_private": "true",
@@ -226,11 +244,17 @@ def main():
     parser.add_argument("--status", action="store_true", help="Check status of Kaggle kernel")
     parser.add_argument("--pull", type=str, default=None, help="Download kernel outputs to the specified directory")
     parser.add_argument("--username", type=str, default=None, help="Kaggle username (auto-detected if omitted)")
+    parser.add_argument("--script", type=str, default=str(RUNNER_SCRIPT), help="Path to Kaggle runner Python script")
+    parser.add_argument("--kernel-slug", type=str, default=KERNEL_SLUG, help="Kaggle kernel slug")
+    parser.add_argument("--kernel-title", type=str, default="LatentTSF Principled Latent-AdaY Verify", help="Kaggle kernel title (must match slug)")
+    parser.add_argument("--latent-obs-weight", type=float, default=1.0, help="Injected LATENT_OBS_WEIGHT for ablation runners")
+    parser.add_argument("--latent-lambda-z", type=float, default=0.1, help="Injected LATENT_LAMBDA_Z for ablation runners")
+    parser.add_argument("--ae-types", type=str, nargs="+", default=None, help="Override AE_TYPES list for smooth-AE runner")
     args = parser.parse_args()
 
     kaggle_bin = find_kaggle_bin()
     username = get_kaggle_username(kaggle_bin, explicit_username=args.username)
-    kernel_ref = f"{username}/{KERNEL_SLUG}"
+    kernel_ref = f"{username}/{args.kernel_slug}"
 
     if args.push:
         if not args.kernel_only:
@@ -241,6 +265,12 @@ def main():
             run_pilot=(not args.unit_only),
             stage2_epochs=args.stage2_epochs,
             enable_gpu=(not args.cpu),
+            script_path=Path(args.script),
+            kernel_slug=args.kernel_slug,
+            kernel_title=args.kernel_title,
+            latent_obs_weight=args.latent_obs_weight,
+            latent_lambda_z=args.latent_lambda_z,
+            ae_types=args.ae_types,
         )
     if args.status:
         run_cmd([kaggle_bin, "kernels", "status", kernel_ref])

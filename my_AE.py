@@ -14,6 +14,19 @@ from my_utils import args_train, set_seed, acquire_device, get_data
 from RevIN import RevIN
 
 
+def _make_activation(name: str) -> nn.Module:
+    name_l = name.lower()
+    if name_l == 'relu':
+        return nn.ReLU()
+    elif name_l == 'gelu':
+        return nn.GELU()
+    elif name_l == 'silu':
+        return nn.SiLU()
+    elif name_l == 'softplus':
+        return nn.Softplus()
+    raise ValueError(f"Unknown activation '{name}'; choose from 'relu', 'gelu', 'silu', 'softplus'")
+
+
 class AutoEncoder(nn.Module):
     """
     MLP AutoEncoder: 2-layer encoder + 2-layer decoder.
@@ -21,25 +34,26 @@ class AutoEncoder(nn.Module):
     Input: (batch, seq_len, enc_in); output: (batch, seq_len, enc_in).
     Latent: (batch, seq_len, d_model).
     """
-    def __init__(self, args):
+    def __init__(self, args, activation: str = 'relu'):
         super(AutoEncoder, self).__init__()
         self.seq_len = args.seq_len
         self.enc_in = args.enc_in
         self.d_model = args.d_model
         self.d_ff = args.d_ff
+        self.activation_name = activation.lower()
 
         # Encoder: 2 layers on last dimension
         self.encoder = nn.Sequential(
             nn.Linear(self.enc_in, self.d_ff),
-            nn.ReLU(),
+            _make_activation(self.activation_name),
             nn.Linear(self.d_ff, self.d_model),
-            nn.ReLU(),
+            _make_activation(self.activation_name),
         )
 
         # Decoder: 2 layers on last dimension
         self.decoder = nn.Sequential(
             nn.Linear(self.d_model, self.d_ff),
-            nn.ReLU(),
+            _make_activation(self.activation_name),
             nn.Linear(self.d_ff, self.enc_in),
         )
 
@@ -288,9 +302,21 @@ def get_autoencoder(args):
     ae_type = getattr(args, 'ae_type', 'MLP').upper()
 
     if ae_type == 'MLP':
-        print(f"Using MLP AutoEncoder (enc_in → d_model)")
+        print(f"Using MLP AutoEncoder (enc_in → d_model, ReLU)")
         print(f"  Latent shape: (batch, seq_len, d_model)")
-        return AutoEncoder(args)
+        return AutoEncoder(args, activation='relu')
+    elif ae_type == 'MLP_GELU':
+        print(f"Using MLP AutoEncoder (enc_in → d_model, GELU)")
+        print(f"  Latent shape: (batch, seq_len, d_model)")
+        return AutoEncoder(args, activation='gelu')
+    elif ae_type == 'MLP_SILU':
+        print(f"Using MLP AutoEncoder (enc_in → d_model, SiLU)")
+        print(f"  Latent shape: (batch, seq_len, d_model)")
+        return AutoEncoder(args, activation='silu')
+    elif ae_type == 'MLP_SOFTPLUS':
+        print(f"Using MLP AutoEncoder (enc_in → d_model, Softplus)")
+        print(f"  Latent shape: (batch, seq_len, d_model)")
+        return AutoEncoder(args, activation='softplus')
     elif ae_type == 'MLP_REVIN':
         print(f"Using MLP AutoEncoder with RevIN (enc_in → d_model)")
         print(f"  Latent shape: (batch, seq_len, d_model)")
@@ -308,7 +334,7 @@ def get_autoencoder(args):
         print(f"  Latent shape: (batch, d_model, enc_in)")
         return TemporalConv1dAutoEncoder(args)
     else:
-        raise ValueError(f"Unknown ae_type: {ae_type}. Choose from ['MLP', 'MLP_REVIN', 'CNN', 'Temporal', 'TemporalCNN']")
+        raise ValueError(f"Unknown ae_type: {ae_type}. Choose from ['MLP', 'MLP_GELU', 'MLP_SILU', 'MLP_SOFTPLUS', 'MLP_REVIN', 'CNN', 'Temporal', 'TemporalCNN']")
 
 
 def valid_autoencoder(args, model, valid_loader, criterion, device):
