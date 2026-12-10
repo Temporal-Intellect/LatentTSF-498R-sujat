@@ -22,7 +22,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 RUNNER_SCRIPT = Path(__file__).resolve().parent / "run_rep_study_kaggle.py"
 
 DATASET_SLUG = "latenttsf-rep-critique-code"
-KERNEL_SLUG = "latenttsf-rep-learning-critique"
+KERNEL_SLUG = "latenttsf-representation-learning-critique"
 KERNEL_TITLE = "LatentTSF Representation Learning Critique"
 STAGE_DS_DIR = Path("/tmp/kaggle_latent_rep_ds")
 STAGE_KERNEL_DIR = Path("/tmp/kaggle_latent_rep_kernel")
@@ -149,22 +149,30 @@ def push_dataset(kaggle_bin: str, username: str) -> None:
     print("Warning: dataset status did not report 'ready' within 120s; proceeding.")
 
 
-def push_kernel(kaggle_bin: str, username: str, stage2_epochs: int, enable_gpu: bool = True) -> None:
+def push_kernel(
+    kaggle_bin: str,
+    username: str,
+    stage2_epochs: int,
+    enable_gpu: bool = True,
+    runner_script: Path = RUNNER_SCRIPT,
+    kernel_slug: str = KERNEL_SLUG,
+    kernel_title: str = KERNEL_TITLE,
+) -> None:
     if STAGE_KERNEL_DIR.exists():
         shutil.rmtree(STAGE_KERNEL_DIR)
     STAGE_KERNEL_DIR.mkdir(parents=True, exist_ok=True)
 
-    script_src = RUNNER_SCRIPT.read_text()
+    script_src = Path(runner_script).read_text()
     header = (
         f"STAGE2_EPOCHS = {int(stage2_epochs)}\n"
         f"DATASET_INPUT_SLUG = {DATASET_SLUG!r}\n\n"
     )
-    code_filename = RUNNER_SCRIPT.name
+    code_filename = Path(runner_script).name
     (STAGE_KERNEL_DIR / code_filename).write_text(header + script_src)
 
     meta = {
-        "id": f"{username}/{KERNEL_SLUG}",
-        "title": KERNEL_TITLE,
+        "id": f"{username}/{kernel_slug}",
+        "title": kernel_title,
         "code_file": code_filename,
         "language": "python",
         "kernel_type": "script",
@@ -187,6 +195,9 @@ def main():
     p.add_argument("--kernel-only", action="store_true")
     p.add_argument("--cpu", action="store_true")
     p.add_argument("--stage2-epochs", type=int, default=50)
+    p.add_argument("--script", type=str, default=str(RUNNER_SCRIPT))
+    p.add_argument("--kernel-slug", type=str, default=KERNEL_SLUG)
+    p.add_argument("--kernel-title", type=str, default=KERNEL_TITLE)
     p.add_argument("--status", action="store_true")
     p.add_argument("--pull", type=str, default=None)
     p.add_argument("--username", type=str, default=None)
@@ -194,12 +205,20 @@ def main():
 
     kaggle_bin = find_kaggle_bin()
     username = get_kaggle_username(kaggle_bin, explicit_username=args.username)
-    kernel_ref = f"{username}/{KERNEL_SLUG}"
+    kernel_ref = f"{username}/{args.kernel_slug}"
 
     if args.push:
         if not args.kernel_only:
             push_dataset(kaggle_bin, username)
-        push_kernel(kaggle_bin, username, stage2_epochs=args.stage2_epochs, enable_gpu=(not args.cpu))
+        push_kernel(
+            kaggle_bin,
+            username,
+            stage2_epochs=args.stage2_epochs,
+            enable_gpu=(not args.cpu),
+            runner_script=Path(args.script),
+            kernel_slug=args.kernel_slug,
+            kernel_title=args.kernel_title,
+        )
     if args.status:
         run_cmd([kaggle_bin, "kernels", "status", kernel_ref])
     if args.pull:
