@@ -14,6 +14,7 @@ from pathlib import Path
 
 DATASET_INPUT_SLUG = globals().get("DATASET_INPUT_SLUG", "latenttsf-rep-critique-code")
 STAGE2_EPOCHS = globals().get("STAGE2_EPOCHS", 50)
+ONLY_DATASETS = globals().get("ONLY_DATASETS", None)
 
 WORK_ROOT = Path("/kaggle/working")
 REPO_DIR = Path("/tmp/LatentTSF_Phase2")
@@ -112,12 +113,16 @@ def main():
     from kaggle_runner.run_rep_study_kaggle import ABLATION_PLAN, DATASET_CONFIGS
     from run_phase2_synthesis import run_phase2_dataset
 
-    for ds_key, _ in ABLATION_PLAN:
+    active_plan = [
+        (ds_key, tasks) for ds_key, tasks in ABLATION_PLAN
+        if ONLY_DATASETS is None or ds_key in ONLY_DATASETS
+    ]
+    for ds_key, _ in active_plan:
         cfg = DATASET_CONFIGS[ds_key]
         download_and_save(cfg["hf_name"], os.path.join(cfg["root_path"], cfg["data_path"]))
 
     suites = []
-    for ds_key, tasks in ABLATION_PLAN:
+    for ds_key, tasks in active_plan:
         try:
             res = run_phase2_dataset(ds_key, DATASET_CONFIGS[ds_key], tasks, stage2_epochs=STAGE2_EPOCHS, gpu_type=gpu_type)
             suites.append(res)

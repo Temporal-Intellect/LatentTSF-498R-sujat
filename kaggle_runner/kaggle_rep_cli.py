@@ -157,6 +157,7 @@ def push_kernel(
     runner_script: Path = RUNNER_SCRIPT,
     kernel_slug: str = KERNEL_SLUG,
     kernel_title: str = KERNEL_TITLE,
+    only_datasets: list[str] | None = None,
 ) -> None:
     if STAGE_KERNEL_DIR.exists():
         shutil.rmtree(STAGE_KERNEL_DIR)
@@ -165,8 +166,11 @@ def push_kernel(
     script_src = Path(runner_script).read_text()
     header = (
         f"STAGE2_EPOCHS = {int(stage2_epochs)}\n"
-        f"DATASET_INPUT_SLUG = {DATASET_SLUG!r}\n\n"
+        f"DATASET_INPUT_SLUG = {DATASET_SLUG!r}\n"
     )
+    if only_datasets:
+        header += f"ONLY_DATASETS = {list(only_datasets)!r}\n"
+    header += "\n"
     code_filename = Path(runner_script).name
     (STAGE_KERNEL_DIR / code_filename).write_text(header + script_src)
 
@@ -198,6 +202,7 @@ def main():
     p.add_argument("--script", type=str, default=str(RUNNER_SCRIPT))
     p.add_argument("--kernel-slug", type=str, default=KERNEL_SLUG)
     p.add_argument("--kernel-title", type=str, default=KERNEL_TITLE)
+    p.add_argument("--only-datasets", type=str, nargs="+", default=None)
     p.add_argument("--status", action="store_true")
     p.add_argument("--pull", type=str, default=None)
     p.add_argument("--username", type=str, default=None)
@@ -218,6 +223,7 @@ def main():
             runner_script=Path(args.script),
             kernel_slug=args.kernel_slug,
             kernel_title=args.kernel_title,
+            only_datasets=args.only_datasets,
         )
     if args.status:
         run_cmd([kaggle_bin, "kernels", "status", kernel_ref])

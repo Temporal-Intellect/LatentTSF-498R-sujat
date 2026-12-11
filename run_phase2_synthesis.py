@@ -584,51 +584,62 @@ def run_phase2_dataset(ds_key: str, cfg: dict, tasks: list[tuple[str, int]], sta
         bx_te, yt_te, bxm_te, bym_te = extract_fast_split_tensors(te_s, p_args.seq_len, pl, p_args.step)
         del tr_s, va_s, te_s
 
-        # Precompute latent caches once per pred_len and share across DLinear & iTransformer!
-        zx_tr_o, zy_tr_o, mu_tr_o = precompute_latent_cache(ae_off, bx_tr, yt_tr, False, False, device, True)
-        zx_va_o, _, mu_va_o = precompute_latent_cache(ae_off, bx_va, yt_va, False, False, device, False)
-        zx_te_o, _, mu_te_o = precompute_latent_cache(ae_off, bx_te, yt_te, False, False, device, False)
-
-        zx_tr_i, zy_tr_i, mu_tr_i = precompute_latent_cache(ae_skip_iso, bx_tr, yt_tr, True, False, device, True)
-        zx_va_i, _, mu_va_i = precompute_latent_cache(ae_skip_iso, bx_va, yt_va, True, False, device, False)
-        zx_te_i, _, mu_te_i = precompute_latent_cache(ae_skip_iso, bx_te, yt_te, True, False, device, False)
-
-        zx_tr_k, zy_tr_k, mu_tr_k = precompute_latent_cache(ae_skip_koop, bx_tr, yt_tr, True, True, device, True)
-        zx_va_k, _, mu_va_k = precompute_latent_cache(ae_skip_koop, bx_va, yt_va, True, True, device, False)
-        zx_te_k, _, mu_te_k = precompute_latent_cache(ae_skip_koop, bx_te, yt_te, True, True, device, False)
-
         raw_packs = ((bx_tr, yt_tr, bxm_tr, bym_tr), (bx_va, yt_va, bxm_va, bym_va), (bx_te, yt_te, bxm_te, bym_te))
-        off_packs = ((zx_tr_o, zy_tr_o, yt_tr, bxm_tr, bym_tr, mu_tr_o), (zx_va_o, yt_va, bxm_va, bym_va, mu_va_o), (zx_te_o, yt_te, bxm_te, bym_te, mu_te_o))
-        iso_packs = ((zx_tr_i, zy_tr_i, yt_tr, bxm_tr, bym_tr, mu_tr_i), (zx_va_i, yt_va, bxm_va, bym_va, mu_va_i), (zx_te_i, yt_te, bxm_te, bym_te, mu_te_i))
-        koo_packs = ((zx_tr_k, zy_tr_k, yt_tr, bxm_tr, bym_tr, mu_tr_k), (zx_va_k, yt_va, bxm_va, bym_va, mu_va_k), (zx_te_k, yt_te, bxm_te, bym_te, mu_te_k))
 
+        # Accumulate per-model variant results while caching ONLY ONE AE at a time (3x lower host RAM)
+        per_model_results = {m_name: [] for m_name in models}
+
+        # 1. Raw observation baselines (P0_RawObs, P0_RawObs_Shift)
         for m_name in models:
-            print(f"\n--- {ds_key} | {m_name} | H={pl} ---", flush=True)
+            print(f"\n--- {ds_key} | {m_name} | H={pl} (Raw baselines) ---", flush=True)
             m_args = make_exp_args(cfg, m_name, pl, train_epochs=stage2_epochs, gpu_type=gpu_type)
             m_args.num_workers = 0
-
-            runs = [
-                ("P0_RawObs", "raw_obs", None, False, False, raw_packs),
-                ("P0_RawObs_Shift", "raw_shift", None, True, False, raw_packs),
-                ("P1_Official_Latent", "official", ae_off, False, False, off_packs),
-                ("S1_ShiftSkipIso_DenseMSE", "dense_mse", ae_skip_iso, True, False, iso_packs),
-                ("S2_ShiftSkipIso_DenseBal", "dense_bal_cos", ae_skip_iso, True, False, iso_packs),
-                ("S3_ShiftSkipKoopman_DenseBal", "dense_bal_koop", ae_skip_koop, True, True, koo_packs),
-            ]
-            v_res = []
-            for v_name, rec, ae_m, sh_a, cs_q, pks in runs:
-                r = run_cached_stage2(v_name, rec, m_args, ae_m, sh_a, cs_q, pks[0], pks[1], pks[2], device)
-                v_res.append(r)
+            for v_name, rec, sh_a in [("P0_RawObs", "raw_obs", False), ("P0_RawObs_Shift", "raw_shift", True)]:
+                r = run_cached_stage2(v_name, rec, m_args, None, sh_a, False, raw_packs[0], raw_packs[1], raw_packs[2], device)
+                per_model_results[m_name].append(r)
                 print(
                     f"  {v_name:30s} -> Test MSE={r['mse']:.4f} | MAE={r['mae']:.4f} "
                     f"(val={r['val_mse']:.4f}, ep={r['actual_epochs']}, {r['time_sec']}s)",
                     flush=True,
                 )
 
-            task_outputs.append({"dataset": ds_key, "model": m_name, "pred_len": pl, "C": cfg["enc_in"], "D": cfg["d_model"], "variants": v_res})
+        # 2. Latent variants: materialize, evaluate, and immediately free ONE AE cache at a time
+        ae_groups = [
+            (ae_off, False, False, [("P1_Official_Latent", "official")]),
+            (ae_skip_iso, True, False, [("S1_ShiftSkipIso_DenseMSE", "dense_mse"), ("S2_ShiftSkipIso_DenseBal", "dense_bal_cos")]),
+            (ae_skip_koop, True, True, [("S3_ShiftSkipKoopman_DenseBal", "dense_bal_koop")]),
+        ]
+        for ae_m, sh_a, cs_q, sub_runs in ae_groups:
+            zx_tr, zy_tr, mu_tr = precompute_latent_cache(ae_m, bx_tr, yt_tr, sh_a, cs_q, device, True)
+            zx_va, _, mu_va = precompute_latent_cache(ae_m, bx_va, yt_va, sh_a, cs_q, device, False)
+            zx_te, _, mu_te = precompute_latent_cache(ae_m, bx_te, yt_te, sh_a, cs_q, device, False)
+            packs = (
+                (zx_tr, zy_tr, yt_tr, bxm_tr, bym_tr, mu_tr),
+                (zx_va, yt_va, bxm_va, bym_va, mu_va),
+                (zx_te, yt_te, bxm_te, bym_te, mu_te),
+            )
+            for m_name in models:
+                m_args = make_exp_args(cfg, m_name, pl, train_epochs=stage2_epochs, gpu_type=gpu_type)
+                m_args.num_workers = 0
+                for v_name, rec in sub_runs:
+                    r = run_cached_stage2(v_name, rec, m_args, ae_m, sh_a, cs_q, packs[0], packs[1], packs[2], device)
+                    per_model_results[m_name].append(r)
+                    print(
+                        f"  [{m_name}] {v_name:30s} -> Test MSE={r['mse']:.4f} | MAE={r['mae']:.4f} "
+                        f"(val={r['val_mse']:.4f}, ep={r['actual_epochs']}, {r['time_sec']}s)",
+                        flush=True,
+                    )
+            del zx_tr, zy_tr, mu_tr, zx_va, mu_va, zx_te, mu_te, packs
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
 
-        del bx_tr, yt_tr, bx_va, yt_va, bx_te, yt_te
-        del zx_tr_o, zy_tr_o, zx_tr_i, zy_tr_i, zx_tr_k, zy_tr_k
+        for m_name in models:
+            task_outputs.append(
+                {"dataset": ds_key, "model": m_name, "pred_len": pl, "C": cfg["enc_in"], "D": cfg["d_model"], "variants": per_model_results[m_name]}
+            )
+
+        del bx_tr, yt_tr, bx_va, yt_va, bx_te, yt_te, raw_packs
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
